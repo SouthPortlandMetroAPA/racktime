@@ -326,7 +326,7 @@
 document.write('<script src="version.js?_=' + Date.now() + '"><\/script>');
 </script>
 <script type="module">
-  // pdf.js v4 ESM build — loads when needed
+  // pdf.js v4 ESM build — used for TEXT extraction (parsing).
   let _pdfjs = null;
   async function ensurePdfJs() {
     if (_pdfjs) return _pdfjs;
@@ -337,6 +337,24 @@ document.write('<script src="version.js?_=' + Date.now() + '"><\/script>');
     return _pdfjs;
   }
   window.ensurePdfJs = ensurePdfJs;
+
+  // pdf-lib — used for PDF MANIPULATION (splitting). Different library
+  // from pdf.js. We need this to extract a single page from a multi-
+  // division bulk PDF and save it as its own standalone PDF, so the
+  // public-facing /?host=X&div=Y view shows only that division's
+  // schedule rather than the entire bulk document.
+  async function ensurePdfLib() {
+    if (window.PDFLib) return window.PDFLib;
+    await new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Failed to load pdf-lib'));
+      document.head.appendChild(s);
+    });
+    return window.PDFLib;
+  }
+  window.ensurePdfLib = ensurePdfLib;
 </script>
 <script>
 const APP_NAME = 'RackTime';
@@ -564,7 +582,8 @@ async function parsePdfPages(file) {
   const data = await file.arrayBuffer();
   const pdf = await lib.getDocument({ data }).promise;
   const results = [];
-  for (let i = 1; i <= pdf.numPages; i++) {
+  const total = pdf.numPages;
+  for (let i = 1; i <= total; i++) {
     const page = await pdf.getPage(i);
     const tc = await page.getTextContent();
     const items = tc.items
@@ -576,12 +595,35 @@ async function parsePdfPages(file) {
         width: it.width || 0
       }));
     const r = _parsePageItems(items);
-    if (r.division) results.push({ ...r, pageIndex: i });
+    if (r.division) results.push({ ...r, pageIndex: i, totalPages: total });
     /* Pages with no division header are silently skipped (cover sheets,
        blank trailing pages). The completion report tells the operator
        "N divisions parsed from M pages" so a partial parse is visible. */
   }
   return results;
+}
+
+/* Split a single page out of a multi-page PDF and return it as a Blob.
+   Used by saveOnePreview() when the source file is a bulk multi-
+   division PDF — each division's storage object must be just its own
+   page, so the public-facing PDF view shows one division's schedule
+   rather than the whole document.
+
+   pageIndex is 1-based to match parsePdfPages() (and human PDF page
+   numbers). Throws on out-of-range. */
+async function extractPageAsPdf(file, pageIndex) {
+  const PDFLib = await window.ensurePdfLib();
+  const bytes = await file.arrayBuffer();
+  const src = await PDFLib.PDFDocument.load(bytes);
+  const total = src.getPageCount();
+  if (pageIndex < 1 || pageIndex > total) {
+    throw new Error('Page ' + pageIndex + ' out of range (PDF has ' + total + ' page' + (total === 1 ? '' : 's') + ')');
+  }
+  const dst = await PDFLib.PDFDocument.create();
+  const [copied] = await dst.copyPages(src, [pageIndex - 1]);
+  dst.addPage(copied);
+  const out = await dst.save();
+  return new Blob([out], { type: 'application/pdf' });
 }
 
 /* Legacy single-result entry point — keeps the old call-shape for any
@@ -652,16 +694,18 @@ async function runParseForEntry(entry) {
 
     /* Promote the first page into this entry. */
     const first = pages[0];
-    entry.division  = first.division;
-    entry.pageIndex = first.pageIndex;
-    entry.hosts     = mapHosts(first.venues);
-    entry.status    = 'ready';
+    entry.division   = first.division;
+    entry.pageIndex  = first.pageIndex;
+    entry.totalPages = first.totalPages;
+    entry.hosts      = mapHosts(first.venues);
+    entry.status     = 'ready';
     renderPreview(entry, /*append=*/false);
 
     /* For each additional page, spawn a new preview entry sharing the
-       SAME file reference. Each card saves independently — one File
-       upload per division, identical bytes, distinct division folder.
-       (Small dedup win available later; not worth blocking on.) */
+       SAME file reference. Each card saves independently — at save
+       time, if the source is a multi-page PDF, the page is split out
+       into its own standalone PDF so the public view shows ONLY that
+       division's schedule. */
     for (let i = 1; i < pages.length; i++) {
       const p = pages[i];
       const sibling = {
@@ -670,6 +714,7 @@ async function runParseForEntry(entry) {
         status: 'ready',
         division: p.division,
         pageIndex: p.pageIndex,
+        totalPages: p.totalPages,
         hosts: mapHosts(p.venues),
         error: null
       };
@@ -838,12 +883,24 @@ async function saveOnePreview(entry) {
   const startTime = (d.start_time  || '').trim() || null;
 
   // Build storage path: <number>/<unix-ts>-<safe-filename>.pdf
+  // For multi-page bulk PDFs (a single file with one division per page),
+  // split out just this division's page before uploading. Otherwise the
+  // public /?host=X&div=Y view would serve the entire bulk document.
   const ts = Date.now();
-  const safeName = entry.file.name.replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
+  const isMultiPage = (entry.totalPages || 1) > 1 && (entry.pageIndex || 0) >= 1;
+  const baseSafe = entry.file.name.replace(/[^a-zA-Z0-9._-]+/g, '-').toLowerCase();
+  const safeName = isMultiPage
+    ? baseSafe.replace(/\.pdf$/i, '') + '-p' + entry.pageIndex + '-div' + number + '.pdf'
+    : baseSafe;
   const pdfPath = number + '/' + ts + '-' + safeName;
 
+  // Extract single-page when needed, upload as a stable PDF blob.
+  const uploadBlob = isMultiPage
+    ? await extractPageAsPdf(entry.file, entry.pageIndex)
+    : entry.file;
+
   // Upload PDF to Storage first; if it fails, we don't pollute the DB
-  await storageUpload(pdfPath, entry.file, 'application/pdf');
+  await storageUpload(pdfPath, uploadBlob, 'application/pdf');
 
   if (division) {
     // Update existing — clobber prior pdf_path; clean up the old object
