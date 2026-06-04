@@ -136,6 +136,35 @@
     display: flex; gap: 8px; flex-wrap: wrap;
     margin-bottom: 12px;
   }
+
+  /* 1.3+: 8-ball / 9-ball pair tabs above the PDF viewer. */
+  .pair-tabs {
+    display: flex; gap: 4px; flex-wrap: wrap;
+    margin: -4px 0 14px;
+    border-bottom: 2px solid #e5e7eb;
+    padding-bottom: 0;
+  }
+  .pair-tab {
+    display: inline-block;
+    padding: 9px 16px;
+    font-weight: 700; font-size: 0.92rem;
+    color: #6b7280;
+    text-decoration: none;
+    border-radius: 8px 8px 0 0;
+    margin-bottom: -2px;
+    border: 2px solid transparent;
+    border-bottom: none;
+    cursor: pointer;
+    transition: background 0.12s;
+  }
+  .pair-tab:hover { background: #f3f4f6; color: #1f2937; }
+  .pair-tab.active {
+    background: #fff;
+    color: var(--spm-accent);
+    border-color: #e5e7eb;
+  }
+  .pair-tab.no-pdf { color: #9ca3af; cursor: default; }
+  .pair-tab-empty { font-weight: 500; font-size: 0.78rem; opacity: 0.75; }
   .btn {
     background: var(--spm-accent); color: #fff;
     text-decoration: none; padding: 8px 16px;
@@ -358,15 +387,23 @@ function renderHost(root, slug) {
   document.title = 'RackTime — ' + h.name;
   document.getElementById('subline').textContent = h.name;
   const divIds = new Set(_hostDivisions.filter(hd => hd.host_id === h.id).map(hd => hd.division_id));
-  // v0.7: sort by day-of-week, then start time. Anything unparseable
-  // sinks to the bottom (still alphabetic by name as a tiebreaker).
-  const divs = _divisions.filter(d => divIds.has(d.id))
-                         .sort(divDayTimeCmp);
-  const divsHtml = divs.length
-    ? '<div class="divs">' + divs.map(d => divCardHtml(d, slug)).join('') + '</div>'
+  const divs = _divisions.filter(d => divIds.has(d.id));
+
+  /* 1.3+: collapse 8-ball/9-ball pairs into single cards before
+   * sorting. Group representative (for day/time sort) is the first
+   * member after the in-group format sort, which puts the 8-format
+   * member first. */
+  const groupsMap = groupDivisionsByPair(divs);
+  const groups = [...groupsMap.values()].sort((ga, gb) => divDayTimeCmp(ga[0], gb[0]));
+
+  const divsHtml = groups.length
+    ? '<div class="divs">' + groups.map(g => groupCardHtml(g, slug)).join('') + '</div>'
     : '<div class="empty"><span class="empty-emoji">\u{1F4C4}</span>'
       + '<div class="empty-title">No divisions yet</div>'
       + '<div class="empty-msg">This host hasn’t been linked to any divisions yet.</div></div>';
+
+  /* Subline count: number of divisions, NOT number of group-cards,
+   * since "X divisions play here" is the truer-to-data statement. */
   root.innerHTML = '<a class="crumb" onclick="goRoot()">← All hosts</a>'
     + '<div class="host-header"><h2>' + esc(h.name) + '</h2>'
     +   '<div class="sub">' + divs.length + ' division' + (divs.length === 1 ? '' : 's') + ' play' + (divs.length === 1 ? 's' : '') + ' here</div>'
@@ -374,7 +411,12 @@ function renderHost(root, slug) {
     + divsHtml;
 }
 
-/* ── PDF view ──────────────────────────────── */
+/* ── PDF view ──────────────────────────────────────────────────────
+ * 1.3+: auto-detects pairing. Given a divId, finds every division at
+ * this host that pairs by name root, and renders a tab for each. The
+ * URL stays `?host=X&div=Y` — clicking a tab updates `div` in-place
+ * so the URL is always shareable to the active tab.
+ */
 function renderPdf(root, slug, divId) {
   const h = _hosts.find(x => x.slug === slug);
   const d = _divisions.find(x => x.id === divId);
@@ -385,23 +427,62 @@ function renderPdf(root, slug, divId) {
       + '<div class="empty"><div class="empty-title">Schedule not found</div></div>';
     return;
   }
-  const title = d.number + ' — ' + d.name;
-  const dt = [d.day_of_play, d.start_time].filter(Boolean).join(' · ');
+
+  /* Find the pair (or singleton group) this division belongs to,
+   * restricted to divisions actually linked to THIS host. */
+  const hostDivIds = new Set(_hostDivisions.filter(hd => hd.host_id === h.id).map(hd => hd.division_id));
+  const hostDivs = _divisions.filter(x => hostDivIds.has(x.id));
+  const groupsMap = groupDivisionsByPair(hostDivs);
+  let group = [d];
+  for (const arr of groupsMap.values()) {
+    if (arr.some(x => x.id === d.id)) { group = arr; break; }
+  }
+  const isPair = group.length > 1;
+  /* If the active div has no PDF but a sibling does, fall through to
+   * the sibling for the initial render — keeps the page useful when
+   * one half of the pair hasn't been uploaded yet. */
+  const activeIdx = Math.max(0, group.findIndex(x => x.id === d.id));
+  const active = group[activeIdx];
+
+  const titleRoot = isPair
+    ? (toTitle(pairRoot(group[0].name)) || group[0].name)
+    : active.name;
+  const title = isPair
+    ? group.map(g => g.number).join('/') + ' — ' + titleRoot
+    : active.number + ' — ' + active.name;
+  const dt = [active.day_of_play, active.start_time].filter(Boolean).join(' · ');
   document.title = 'RackTime — ' + h.name + ' · ' + title;
   document.getElementById('subline').textContent = h.name;
-  if (!d.pdf_path) {
+
+  /* Tab strip — only shown when there's a real pair. */
+  const tabsHtml = isPair
+    ? '<div class="pair-tabs">' + group.map((g, i) => {
+        const label = pairFormatLabel(g.name) || ('#' + g.number);
+        const cls = 'pair-tab' + (g.id === active.id ? ' active' : '') + (g.pdf_path ? '' : ' no-pdf');
+        return '<a class="' + cls + '" '
+          + 'onclick="event.preventDefault();goPdf(\'' + esc(slug) + '\',' + g.id + ')" '
+          + 'href="?host=' + encodeURIComponent(slug) + '&div=' + g.id + '">'
+          + esc(label)
+          + (g.pdf_path ? '' : '<span class="pair-tab-empty"> · no PDF</span>')
+          + '</a>';
+      }).join('') + '</div>'
+    : '';
+
+  if (!active.pdf_path) {
     root.innerHTML = '<a class="crumb" onclick="goHost(\'' + esc(slug) + '\')">← ' + esc(h.name) + '</a>'
       + '<div class="host-header"><h2>' + esc(title) + '</h2>'
       +   (dt ? '<div class="sub">' + esc(dt) + '</div>' : '')
       + '</div>'
+      + tabsHtml
       + '<div class="empty"><div class="empty-title">PDF not uploaded yet</div></div>';
     return;
   }
-  const url = pdfPublicUrl(d.pdf_path);
+  const url = pdfPublicUrl(active.pdf_path);
   root.innerHTML = '<a class="crumb" onclick="goHost(\'' + esc(slug) + '\')">← ' + esc(h.name) + '</a>'
     + '<div class="host-header"><h2>' + esc(title) + '</h2>'
     +   (dt ? '<div class="sub">' + esc(dt) + '</div>' : '')
     + '</div>'
+    + tabsHtml
     + '<div class="viewer-actions">'
     +   '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF in new tab</a>'
     +   '<a class="btn outline" href="' + esc(url) + '" download>Download</a>'
@@ -495,29 +576,119 @@ function divDayTimeCmp(a, b) {
       || (timeToMin(a.start_time) - timeToMin(b.start_time))
       || a.name.localeCompare(b.name);
 }
-function divCardHtml(d, slug) {
-  const hasPdf = !!d.pdf_path;
-  const day = d.day_of_play ? esc(d.day_of_play) : '';
-  const time = d.start_time ? esc(d.start_time) : '';
+
+/* ── 1.3+: pair 8-ball + 9-ball divisions of the same league ────────
+ * A "league" in SPM-speak is the same teams playing on the same night,
+ * with separate 8-Ball and 9-Ball division numbers. Names follow a
+ * strict convention: "<Root> 8 Ball" and "<Root> 9 Ball" (or 9-Ball,
+ * or 8/9 Doubles). The root is identical between the pair.
+ *
+ * Pairing identity = the stripped root, lowercased. Divisions whose
+ * names don't contain an 8/9 format suffix (Masters, Ladies-North,
+ * etc.) get a unique key that includes the division id so they stay
+ * singletons.
+ *
+ * Display: one card per pairing key on the host page. Singletons
+ * render exactly as before; pairs render with the root as title and
+ * tabs in the PDF view.
+ */
+function pairRoot(name) {
+  return String(name || '')
+    .toLowerCase()
+    /* strip a trailing 8/9 format token — "8 Ball", "9-Ball", "8 Doubles", etc. */
+    .replace(/\s*\b[89]\s*[-\s]?(ball|doubles)\b\s*/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+/* Returns the format keyword found in a name ("8 Ball" / "9 Ball" /
+ * "8 Doubles" / "9 Doubles") for use as a tab label. Falls back to the
+ * raw name when no format pattern matches (singletons). */
+function pairFormatLabel(name) {
+  const m = String(name || '').match(/\b([89])\s*[-\s]?(ball|doubles)\b/i);
+  if (!m) return String(name || '');
+  const ball = m[1] === '8' ? '8' : '9';
+  const kind = m[2].toLowerCase() === 'doubles' ? 'Doubles' : 'Ball';
+  return ball + '-' + kind;
+}
+
+/* Group an array of divisions into pairing-key buckets. A singleton's
+ * key is the root if no other division shares it, else (defensively) a
+ * uid; in either case the group has length 1. Sorts each group so the
+ * 8-format tab renders before 9-format. */
+function groupDivisionsByPair(divs) {
+  const buckets = new Map();
+  for (const d of divs) {
+    const root = pairRoot(d.name);
+    /* Names with no 8/9 token (Masters, Ladies-North, etc.) collide on
+     * the root alone, so use the raw name to keep them apart. */
+    const hasFormatToken = /\b[89]\s*[-\s]?(ball|doubles)\b/i.test(d.name || '');
+    const key = hasFormatToken ? ('pair::' + root) : ('solo::' + d.id + '::' + root);
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(d);
+  }
+  for (const arr of buckets.values()) {
+    arr.sort((a, b) => {
+      const af = pairFormatLabel(a.name);
+      const bf = pairFormatLabel(b.name);
+      return af.localeCompare(bf);   /* "8-Ball" < "9-Ball", etc. */
+    });
+  }
+  return buckets;
+}
+/* 1.3+: render a card for a pairing group (1..N divisions). Singletons
+ * render with the full division name; pairs render with the stripped
+ * root + number chips for both members. Day/time taken from the first
+ * member (paired divisions all play on the same night per league
+ * convention). Click target is the first member with a pdf_path —
+ * the detail view auto-detects the pair and shows tabs. */
+function groupCardHtml(group, slug) {
+  const isPair = group.length > 1;
+  const repForClick = group.find(d => !!d.pdf_path) || group[0];
+  const anyPdf = group.some(d => !!d.pdf_path);
+
+  /* Day/time from the first member (group's are same-league = same night). */
+  const d0 = group[0];
+  const day = d0.day_of_play ? esc(d0.day_of_play) : '';
+  const time = d0.start_time ? esc(d0.start_time) : '';
   const whenInner = (day || time)
     ? (day && time ? (day + '<span class="dot">·</span>' + time) : (day || time))
     : '<span class="tba">Day &amp; time TBA</span>';
-  const numChip = '<span class="num">#' + esc(d.number) + '</span>';
+
+  /* Number chip(s). For pairs we show both numbers separated by /. */
+  const numChip = '<span class="num">#'
+    + group.map(g => esc(g.number)).join(' / ')
+    + '</span>';
+
+  /* Title. Pair → stripped root (per user request, no format suffix).
+   * Singleton → the original name. Capitalize the root since pairRoot()
+   * lowercases. */
+  const title = isPair
+    ? toTitle(pairRoot(d0.name)) || esc(d0.name)
+    : esc(d0.name);
+
   const inner = ''
     + '<div class="div-text">'
     +   '<div class="div-when">' + whenInner + '</div>'
-    +   '<div class="div-name">' + numChip + esc(d.name) + '</div>'
+    +   '<div class="div-name">' + numChip + title + '</div>'
     + '</div>';
-  if (!hasPdf) {
+
+  if (!anyPdf) {
     return '<div class="div-card" style="cursor:default">'
       + inner
       + '<span class="div-no-pdf">No PDF yet</span>'
       + '</div>';
   }
-  return '<a class="div-card" onclick="event.preventDefault();goPdf(\'' + esc(slug) + '\',' + d.id + ')" href="?host=' + encodeURIComponent(slug) + '&div=' + d.id + '">'
+  return '<a class="div-card" onclick="event.preventDefault();goPdf(\'' + esc(slug) + '\',' + repForClick.id + ')" href="?host=' + encodeURIComponent(slug) + '&div=' + repForClick.id + '">'
     + inner
     + '<div class="div-go">' + svgChevron() + '</div>'
     + '</a>';
+}
+
+/* Title-case a multi-word string, preserving internal characters. */
+function toTitle(s) {
+  return String(s || '').split(/\s+/).map(w =>
+    w ? w.charAt(0).toUpperCase() + w.slice(1) : w
+  ).join(' ');
 }
 
 /* ── Init ──────────────────────────────────── */
