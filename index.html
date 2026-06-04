@@ -341,12 +341,48 @@ function goHost(slug) { setRoute({ view: 'host', host: slug }); render(); }
 function goPdf(slug, divId) { setRoute({ view: 'pdf', host: slug, divId }); render(); }
 
 /* ── Render entry ───────────────────────────── */
+/* 1.4+: cache a fingerprint of what's currently rendered on the PDF
+   view so the 30-second periodic refresh (init's setInterval) doesn't
+   tear down the pdf.js canvas + re-fetch the bytes when nothing
+   relevant has actually changed. The PDF viewer was visibly flickering
+   because every render() call rebuilt the viewRoot innerHTML and
+   triggered a fresh renderPdfInto().
+
+   Fingerprint = active host + active divId + the (id, pdf_path) tuple
+   for every paired-division member. Any change (PDF re-uploaded, pair
+   member added/removed, host re-linked) bumps the fingerprint and
+   forces a fresh render. Same fingerprint → skip silently.
+
+   Reset when navigating to non-PDF views so revisiting the PDF page
+   after going elsewhere ALWAYS re-renders. */
+let _renderedPdfFp = null;
 function render() {
   const r = parseRoute();
   const root = document.getElementById('viewRoot');
+  if (r.view === 'pdf') {
+    const fp = _pdfRouteFingerprint(r);
+    if (fp && fp === _renderedPdfFp) return;   /* canvas still fresh — keep it */
+    _renderedPdfFp = fp;
+    return renderPdf(root, r.host, r.divId);
+  }
+  _renderedPdfFp = null;                       /* drop cache on navigate-away */
   if (r.view === 'root') return renderRoot(root);
   if (r.view === 'host') return renderHost(root, r.host);
-  if (r.view === 'pdf')  return renderPdf(root, r.host, r.divId);
+}
+function _pdfRouteFingerprint(r) {
+  if (r.view !== 'pdf') return null;
+  const h = _hosts.find(x => x.slug === r.host);
+  const d = _divisions.find(x => x.id === r.divId);
+  if (!h || !d) return null;
+  const hostDivIds = new Set(_hostDivisions.filter(hd => hd.host_id === h.id).map(hd => hd.division_id));
+  const hostDivs = _divisions.filter(x => hostDivIds.has(x.id));
+  const groupsMap = groupDivisionsByPair(hostDivs);
+  let group = [d];
+  for (const arr of groupsMap.values()) {
+    if (arr.some(x => x.id === d.id)) { group = arr; break; }
+  }
+  return 'pdf:' + r.host + ':' + r.divId + ':'
+    + group.map(g => g.id + '=' + (g.pdf_path || '')).join(',');
 }
 
 /* ── Directory ──────────────────────────────── */
