@@ -521,7 +521,7 @@ function _parsePageItems(items) {
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
-      if (chunk) venues.add(chunk);
+      if (chunk && !isPlaceholderVenue(chunk)) venues.add(chunk);
     }
   }
 
@@ -529,6 +529,34 @@ function _parsePageItems(items) {
     division: divNumber ? { number: divNumber, name: divName, day_of_play: dayOfPlay, start_time: startTime } : null,
     venues: [...venues].sort()
   };
+}
+
+/* Placeholder text the team-list uses for non-venue rows. APA schedules
+   put "No Match This Week" in the venue column when a team is on a bye,
+   and "To Be Announced" / "TBA" / "TBD" for unfilled team slots. The
+   parser used to capture these as real venues and create ghost hosts
+   that ended up linked to every division in a multi-page PDF (since
+   every page has at least one bye row). 1.0 → 1.1 regression fix.
+
+   Match is case-insensitive, whitespace-normalized, and matches the
+   ENTIRE string only (so a real venue named "TBD Sports Bar" would not
+   trip it — though no such venue exists in this league as of writing). */
+const _PLACEHOLDER_VENUES = new Set([
+  'no match this week',
+  'no match',
+  'bye',
+  'bye week',
+  'to be announced',
+  'tba',
+  'tbd',
+  'forfeit',
+  'forfeited',
+  'open',
+  'pending'
+]);
+function isPlaceholderVenue(s) {
+  const norm = String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return _PLACEHOLDER_VENUES.has(norm);
 }
 
 async function parsePdfPages(file) {
@@ -832,7 +860,11 @@ async function saveOnePreview(entry) {
     _divisions.push(division);
   }
 
-  // 2. For each host venue: find existing (case-insensitive), or create.
+  // 2. Resolve every parsed venue to a host id (creating new hosts as needed).
+  //    Pure auto-creation by name is the long-standing behavior. We DO NOT
+  //    auto-create hosts for placeholder strings — the parser already
+  //    filters those out, so anything reaching here is a real venue.
+  const desiredHostIds = new Set();
   for (const h of entry.hosts) {
     let host = h.host_id ? _hosts.find(x => x.id === h.host_id) : null;
     if (!host) {
@@ -840,6 +872,12 @@ async function saveOnePreview(entry) {
       host = _hosts.find(x => normalizeKey(x.name) === key) || null;
     }
     if (!host) {
+      // Defensive: skip placeholder strings if any slip past the parser
+      // (e.g. a future PDF template uses a new bye-row variant we haven't
+      // catalogued yet). Better to drop than to create a ghost host.
+      if (typeof isPlaceholderVenue === 'function' && isPlaceholderVenue(h.name)) {
+        continue;
+      }
       // Auto-create with auto-slug (collision-safe)
       let baseSlug = slugify(h.name) || 'host';
       let cand = baseSlug, n = 1;
@@ -848,13 +886,36 @@ async function saveOnePreview(entry) {
       host = Array.isArray(created) ? created[0] : created;
       _hosts.push(host);
     }
-    // 3. Link host to division if not already
-    const alreadyLinked = _hostDivisions.some(x => x.host_id === host.id && x.division_id === division.id);
-    if (!alreadyLinked) {
-      await sb('POST', 'host_divisions', { host_id: host.id, division_id: division.id },
-        { Prefer: 'resolution=merge-duplicates,return=minimal' });
-      _hostDivisions.push({ host_id: host.id, division_id: division.id });
+    desiredHostIds.add(host.id);
+  }
+
+  // 3. Sync host_divisions for THIS division to exactly match the current
+  //    parse — delete-then-insert pattern. The save operation owns the
+  //    division's host links; if a team moves bars across sessions, the
+  //    old venue MUST disappear from the listing. Pre-1.1, save was
+  //    union-only, so stale rows accumulated forever.
+  //
+  //    Order matters: delete first so partial-failure on insert leaves a
+  //    clean (possibly empty) state rather than a stale union.
+  const existingForDiv = _hostDivisions.filter(x => x.division_id === division.id);
+  const existingHostIds = new Set(existingForDiv.map(x => x.host_id));
+  const toDelete = [...existingHostIds].filter(hid => !desiredHostIds.has(hid));
+  const toInsert = [...desiredHostIds].filter(hid => !existingHostIds.has(hid));
+
+  if (toDelete.length) {
+    // PostgREST: ?host_id=in.(1,2,3)&division_id=eq.N — bulk delete in one shot
+    const idList = toDelete.join(',');
+    await sb('DELETE', 'host_divisions?division_id=eq.' + division.id + '&host_id=in.(' + idList + ')');
+    // Sync local cache
+    for (const hid of toDelete) {
+      const i = _hostDivisions.findIndex(x => x.host_id === hid && x.division_id === division.id);
+      if (i >= 0) _hostDivisions.splice(i, 1);
     }
+  }
+  for (const hid of toInsert) {
+    await sb('POST', 'host_divisions', { host_id: hid, division_id: division.id },
+      { Prefer: 'resolution=merge-duplicates,return=minimal' });
+    _hostDivisions.push({ host_id: hid, division_id: division.id });
   }
 }
 
