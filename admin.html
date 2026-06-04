@@ -449,25 +449,23 @@ async function storageDelete(path) {
 }
 
 /* ════════════════════════════════════════════════════════════════════════
-   PDF PARSING — extract division number/name + venue names
+   PDF PARSING — extract division number/name + venue names per page.
+
+   v1: only read page 1.
+   v2 (this fix): parse EVERY page, return an array of per-page divisions.
+       SPM bulk schedule PDFs contain one division per page (12+ pages
+       for a Tri-Annual schedule). The page-1 assumption silently
+       dropped every division after the first.
+
+   parsePdfPages(file) → [ { division, venues, pageIndex }, ... ]
+     pages with no detectable header are skipped (cover sheets, etc.)
+   parsePdf(file)      → legacy single-result wrapper (page 1 only),
+                         kept for any callers that still expect the old
+                         shape.
    ════════════════════════════════════════════════════════════════════════ */
-async function parsePdf(file) {
-  const lib = await window.ensurePdfJs();
-  const data = await file.arrayBuffer();
-  const pdf = await lib.getDocument({ data }).promise;
-  const page = await pdf.getPage(1);
-  const tc = await page.getTextContent();
-
-  const items = tc.items
-    .filter(it => it && it.str != null)
-    .map(it => ({
-      x: it.transform[4],
-      y: Math.round(it.transform[5]),
-      str: it.str,
-      width: it.width || 0
-    }));
-
-  // Group into rows by Y (PDF y origin is bottom-left; higher Y = nearer top)
+function _parsePageItems(items) {
+  /* Group page text items into rows by Y; extract division header,
+     day, start time, and venue names from team rows. */
   const rowsByY = new Map();
   for (const it of items) {
     if (!rowsByY.has(it.y)) rowsByY.set(it.y, []);
@@ -475,7 +473,6 @@ async function parsePdf(file) {
   }
   const yKeys = [...rowsByY.keys()].sort((a, b) => b - a);
 
-  // ── Header: find a line matching "NNN - Name" or "NNN — Name"
   let divNumber = null, divName = null;
   for (const y of yKeys) {
     const row = rowsByY.get(y).sort((a, b) => a.x - b.x);
@@ -484,7 +481,6 @@ async function parsePdf(file) {
     if (m) { divNumber = m[1]; divName = m[2].trim(); break; }
   }
 
-  // ── Day / start time (anywhere on page)
   let dayOfPlay = null, startTime = null;
   for (const y of yKeys) {
     const text = rowsByY.get(y).sort((a, b) => a.x - b.x).map(r => r.str).join(' ').replace(/\s+/g, ' ').trim();
@@ -494,7 +490,6 @@ async function parsePdf(file) {
     if (mt && !startTime) startTime = mt[1].trim();
   }
 
-  // ── Team rows: each starts with a 4-5 digit team number
   const teamRows = [];
   for (const y of yKeys) {
     const row = rowsByY.get(y).sort((a, b) => a.x - b.x);
@@ -503,11 +498,6 @@ async function parsePdf(file) {
     if (/^\d{4,5}$/.test(first)) teamRows.push(row);
   }
 
-  // Determine column start X coordinates from the first team row.
-  // pdf.js reports inflated synthetic widths on whitespace-only "space" items
-  // (they cover the gap between visible columns at some weird scale, e.g.
-  // width=5479 on a single space). So END-based gap detection misfires.
-  // Filter to non-whitespace items and use START-to-START gaps instead.
   let columnXs = [];
   if (teamRows.length) {
     const firstNoWS = teamRows[0].filter(it => it.str.trim().length > 0).sort((a, b) => a.x - b.x);
@@ -518,8 +508,6 @@ async function parsePdf(file) {
     }
   }
 
-  // Venue is the 3rd column (index 2). Filter each team row's items by X,
-  // skip whitespace-only items, and concatenate the venue chunk per row.
   const venues = new Set();
   if (columnXs.length >= 3) {
     const venueStart = columnXs[2] - 2;
@@ -541,6 +529,38 @@ async function parsePdf(file) {
     division: divNumber ? { number: divNumber, name: divName, day_of_play: dayOfPlay, start_time: startTime } : null,
     venues: [...venues].sort()
   };
+}
+
+async function parsePdfPages(file) {
+  const lib = await window.ensurePdfJs();
+  const data = await file.arrayBuffer();
+  const pdf = await lib.getDocument({ data }).promise;
+  const results = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
+    const tc = await page.getTextContent();
+    const items = tc.items
+      .filter(it => it && it.str != null)
+      .map(it => ({
+        x: it.transform[4],
+        y: Math.round(it.transform[5]),
+        str: it.str,
+        width: it.width || 0
+      }));
+    const r = _parsePageItems(items);
+    if (r.division) results.push({ ...r, pageIndex: i });
+    /* Pages with no division header are silently skipped (cover sheets,
+       blank trailing pages). The completion report tells the operator
+       "N divisions parsed from M pages" so a partial parse is visible. */
+  }
+  return results;
+}
+
+/* Legacy single-result entry point — keeps the old call-shape for any
+   caller that wasn't multi-page-aware. Returns just page 1's result. */
+async function parsePdf(file) {
+  const pages = await parsePdfPages(file);
+  return pages[0] || { division: null, venues: [] };
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -586,25 +606,63 @@ function queueFiles(fileList) {
 
 async function runParseForEntry(entry) {
   try {
-    const parsed = await parsePdf(entry.file);
-    if (!parsed.division || !parsed.division.number) {
-      throw new Error("Couldn't find a division number/name in the header.");
+    /* Parse EVERY page (v0.2+) — SPM bulk schedule PDFs have one
+       division per page. Each detected division becomes its own
+       preview card. The first page populates the entry we already
+       created on file-drop; pages 2..N spawn new sibling entries. */
+    const pages = await parsePdfPages(entry.file);
+    if (!pages.length) {
+      throw new Error("Couldn't find a division number/name in any page of this PDF.");
     }
-    entry.division = parsed.division;
-    // Map parsed venue names against existing hosts (case-insensitive on normalized name)
     const existingByKey = new Map(_hosts.map(h => [normalizeKey(h.name), h]));
-    entry.hosts = parsed.venues.map(name => {
+    const mapHosts = (venues) => venues.map(name => {
       const existing = existingByKey.get(normalizeKey(name));
       return existing
         ? { name: existing.name, kind: 'existing', host_id: existing.id }
         : { name, kind: 'new' };
     });
-    entry.status = 'ready';
+
+    /* Promote the first page into this entry. */
+    const first = pages[0];
+    entry.division  = first.division;
+    entry.pageIndex = first.pageIndex;
+    entry.hosts     = mapHosts(first.venues);
+    entry.status    = 'ready';
+    renderPreview(entry, /*append=*/false);
+
+    /* For each additional page, spawn a new preview entry sharing the
+       SAME file reference. Each card saves independently — one File
+       upload per division, identical bytes, distinct division folder.
+       (Small dedup win available later; not worth blocking on.) */
+    for (let i = 1; i < pages.length; i++) {
+      const p = pages[i];
+      const sibling = {
+        id: 'pv-' + Math.random().toString(36).slice(2, 9),
+        file: entry.file,
+        status: 'ready',
+        division: p.division,
+        pageIndex: p.pageIndex,
+        hosts: mapHosts(p.venues),
+        error: null
+      };
+      _previews.push(sibling);
+      renderPreview(sibling, /*append=*/true);
+    }
+
+    /* User-visible completion summary: lets the operator notice silent
+       partial parses (e.g. one page lacked a header). */
+    const status = document.getElementById('uploadStatus');
+    if (status) {
+      const msg = pages.length === 1
+        ? '✓ Parsed 1 division from ' + entry.file.name
+        : '✓ Parsed ' + pages.length + ' divisions from ' + entry.file.name;
+      setStatus('uploadStatus', msg, 'ok');
+    }
   } catch (e) {
     entry.status = 'error';
     entry.error = e.message || String(e);
+    renderPreview(entry, /*append=*/false);
   }
-  renderPreview(entry, /*append=*/false);
   updateSaveAllState();
 }
 
@@ -650,9 +708,15 @@ function previewHtml(e) {
       +   '<div class="pv-hosts" data-host-grid="1">' + (hostsHtml || '<span class="hint">None detected.</span>') + '</div>'
       + '</div></div>';
   }
+  /* 0.2+: show page index next to filename when the PDF was multi-page,
+     so the operator can correlate each preview card with the source
+     page if they need to. */
+  const pageLabel = e.pageIndex && e.pageIndex > 0
+    ? ' <span class="hint" style="font-size:0.78rem">· page ' + e.pageIndex + '</span>'
+    : '';
   return '<div class="pv ' + e.status + '" id="' + e.id + '">'
     + '<div class="pv-head">'
-    +   '<div class="pv-filename">' + esc(e.file.name) + '</div>'
+    +   '<div class="pv-filename">' + esc(e.file.name) + pageLabel + '</div>'
     +   '<span class="pv-status ' + e.status + '">' + statusLabel + '</span>'
     +   (e.status !== 'saved' ? '<button class="btn btn-outline btn-sm" data-act="remove">Remove</button>' : '')
     + '</div>'
