@@ -254,6 +254,8 @@
   </div>
 </div>
 
+<div id="sessionBar" class="wrap" style="display:none; padding-top:12px; padding-bottom:0; align-items:center; gap:8px; font-size:0.9rem; font-weight:700; color:var(--muted)"></div>
+
 <div id="viewRoot" class="wrap"></div>
 
 <script>
@@ -271,7 +273,10 @@ const HEADERS_APA   = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Ac
 const HEADERS_SLATE = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Accept-Profile': 'slate' };
 
 let _hosts = [];
-let _divisions = [];
+let _divisions = [];          // scoped to the selected session
+let _allDivisions = [];       // every session's divisions (source for the filter)
+let _sessions = [];           // sessions that HAVE divisions [{id,name,is_current,start_date}]
+let _sessionId = null;        // selected session; sticky across the 30s refresh
 let _hostDivisions = [];
 let _versionMismatch = false;
 
@@ -340,24 +345,70 @@ async function sb(method, path) {
    that actually has divisions — so there's no empty gap during a session
    rollover before the new schedule is uploaded. sessions.id is NON-chronological,
    so we never pick by max(id). */
-async function currentSessionId(divisions) {
-  const present = [...new Set(divisions.map(d => d.session_id).filter(x => x != null))];
-  if (present.length <= 1) return present.length ? present[0] : null;
+/* Session metadata for the sessions that actually have divisions, newest
+   first. sessions.id is NON-chronological, so we sort by start_date, never id. */
+async function loadSessionMeta(ids) {
+  if (!ids.length) return [];
   try {
-    const r = await fetch(SB_URL + '/rest/v1/sessions?select=id,is_current,start_date&id=in.(' + present.join(',') + ')', { headers: HEADERS_SLATE });
-    const sess = r.ok ? await r.json() : [];
-    const cur = sess.find(s => s.is_current);
-    if (cur) return cur.id;
-    sess.sort((a, b) => String(b.start_date || '').localeCompare(String(a.start_date || '')));
-    return sess.length ? sess[0].id : present[0];
-  } catch (_) { return present[present.length - 1]; }
+    const r = await fetch(SB_URL + '/rest/v1/sessions?select=id,name,is_current,start_date&id=in.(' + ids.join(',') + ')', { headers: HEADERS_SLATE });
+    const s = r.ok ? await r.json() : [];
+    s.sort((a, b) => String(b.start_date || '').localeCompare(String(a.start_date || '')));
+    return s;
+  } catch (_) { return ids.map(id => ({ id: id, name: 'Session ' + id, is_current: false, start_date: null })); }
+}
+/* Default session = the current one (is_current) if it has divisions, else the
+   newest-by-start_date that does. _sessions is already start_date-desc sorted. */
+function defaultSessionId() {
+  if (!_sessions.length) return null;
+  const cur = _sessions.find(s => s.is_current);
+  return cur ? cur.id : _sessions[0].id;
+}
+/* Re-scope the visible divisions to the selected session. */
+function applySession() {
+  _divisions = _sessionId == null ? _allDivisions : _allDivisions.filter(d => d.session_id === _sessionId);
 }
 async function loadAll() {
   _hosts          = await sb('GET', 'hosts?archived_at=is.null&order=name.asc') || [];
-  const allDivs   = await sb('GET', 'divisions?select=id,number,name,day_of_play,start_time,pdf_path,session_id&order=number.asc') || [];
+  _allDivisions   = await sb('GET', 'divisions?select=id,number,name,day_of_play,start_time,pdf_path,session_id&order=number.asc') || [];
   _hostDivisions  = await sb('GET', 'host_divisions?select=host_id,division_id') || [];
-  const sid = await currentSessionId(allDivs);
-  _divisions = sid == null ? allDivs : allDivs.filter(d => d.session_id === sid);
+  const present = [...new Set(_allDivisions.map(d => d.session_id).filter(x => x != null))];
+  _sessions = await loadSessionMeta(present);
+  // Keep the viewer's chosen session across the 30s refresh; only (re)default
+  // when nothing is selected or the selection no longer has divisions.
+  if (_sessionId == null || !_sessions.some(s => s.id === _sessionId)) _sessionId = defaultSessionId();
+  applySession();
+  renderSessionBar();
+}
+
+/* Session picker — only shown when more than one session has divisions.
+   Rebuilds only when the session set changes, so the 30s refresh never
+   resets an open dropdown or the viewer's choice. */
+let _sessionBarSig = '';
+function renderSessionBar() {
+  const bar = document.getElementById('sessionBar');
+  if (!bar) return;
+  // Show whenever at least one session has divisions (single-option now, a real
+  // picker the moment a second session — e.g. Fall — is uploaded).
+  if (_sessions.length < 1) { bar.style.display = 'none'; bar.innerHTML = ''; _sessionBarSig = ''; return; }
+  const sig = _sessions.map(s => s.id + (s.is_current ? 'c' : '')).join(',');
+  if (sig === _sessionBarSig) {
+    const cur = document.getElementById('sessionSel');
+    if (cur && String(_sessionId) !== cur.value) cur.value = String(_sessionId);
+    return;
+  }
+  _sessionBarSig = sig;
+  bar.style.display = 'flex';
+  bar.innerHTML = '<label for="sessionSel" style="margin:0">Session:</label>'
+    + '<select id="sessionSel" style="font:inherit;font-weight:700;padding:6px 10px;border:1px solid var(--border,#d9d9e3);border-radius:8px;background:#fff;color:var(--text,#1a1a1a)">'
+    + _sessions.map(s => '<option value="' + s.id + '"' + (s.id === _sessionId ? ' selected' : '') + '>'
+        + esc(s.name) + (s.is_current ? ' (current)' : '') + '</option>').join('')
+    + '</select>';
+  document.getElementById('sessionSel').addEventListener('change', function () {
+    _sessionId = parseInt(this.value, 10);
+    applySession();
+    _renderedPdfFp = null;   // force PDF view to rebuild for the new session
+    render();
+  });
 }
 
 /* ── Routing ────────────────────────────────── */
