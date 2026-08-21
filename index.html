@@ -489,10 +489,26 @@ function renderRoot(root) {
       + '</div>';
     return;
   }
+  // Count divisions per host WITHIN the selected session only (_divisions is
+  // already session-scoped; _hostDivisions spans all sessions).
+  const sessionDivIds = new Set(_divisions.map(d => d.id));
   const countByHost = new Map();
-  for (const hd of _hostDivisions) countByHost.set(hd.host_id, (countByHost.get(hd.host_id) || 0) + 1);
+  for (const hd of _hostDivisions) {
+    if (!sessionDivIds.has(hd.division_id)) continue;
+    countByHost.set(hd.host_id, (countByHost.get(hd.host_id) || 0) + 1);
+  }
+  // Only list hosts that actually have a schedule to view this session.
+  const visibleHosts = _hosts.filter(h => (countByHost.get(h.id) || 0) > 0);
+  if (!visibleHosts.length) {
+    root.innerHTML = '<div class="empty">'
+      + '<span class="empty-emoji">\u{1F4C5}</span>'
+      + '<div class="empty-title">No schedules for this session yet</div>'
+      + '<div class="empty-msg">Check back once this session’s division PDFs are posted' + (_sessions.length > 1 ? ', or pick another session above.' : '.') + '</div>'
+      + '</div>';
+    return;
+  }
   root.innerHTML = '<div class="hosts">'
-    + _hosts.map(h => {
+    + visibleHosts.map(h => {
         const n = countByHost.get(h.id) || 0;
         return '<a class="host-card" onclick="event.preventDefault();goHost(\'' + esc(h.slug) + '\')" href="?host=' + encodeURIComponent(h.slug) + '">'
           + '<div class="host-name">' + esc(h.name) + '</div>'
