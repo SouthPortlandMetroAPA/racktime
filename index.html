@@ -266,8 +266,9 @@ const SB_ANON = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsIn
 const SCHEMA = 'racktime';
 const BUCKET = 'racktime';
 
-const HEADERS_READ = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Accept-Profile': SCHEMA };
-const HEADERS_APA  = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Accept-Profile': 'apa_core' };
+const HEADERS_READ  = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Accept-Profile': SCHEMA };
+const HEADERS_APA   = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Accept-Profile': 'apa_core' };
+const HEADERS_SLATE = { apikey: SB_ANON, Authorization: 'Bearer ' + SB_ANON, 'Accept-Profile': 'slate' };
 
 let _hosts = [];
 let _divisions = [];
@@ -334,10 +335,29 @@ async function sb(method, path) {
   if (!r.ok) throw new Error('Supabase ' + r.status + ': ' + (await r.text()).substring(0, 300));
   return r.json();
 }
+/* Which session's schedule should the public site show? The current session
+   (slate.is_current) if it has divisions, else the newest session by start_date
+   that actually has divisions — so there's no empty gap during a session
+   rollover before the new schedule is uploaded. sessions.id is NON-chronological,
+   so we never pick by max(id). */
+async function currentSessionId(divisions) {
+  const present = [...new Set(divisions.map(d => d.session_id).filter(x => x != null))];
+  if (present.length <= 1) return present.length ? present[0] : null;
+  try {
+    const r = await fetch(SB_URL + '/rest/v1/sessions?select=id,is_current,start_date&id=in.(' + present.join(',') + ')', { headers: HEADERS_SLATE });
+    const sess = r.ok ? await r.json() : [];
+    const cur = sess.find(s => s.is_current);
+    if (cur) return cur.id;
+    sess.sort((a, b) => String(b.start_date || '').localeCompare(String(a.start_date || '')));
+    return sess.length ? sess[0].id : present[0];
+  } catch (_) { return present[present.length - 1]; }
+}
 async function loadAll() {
   _hosts          = await sb('GET', 'hosts?archived_at=is.null&order=name.asc') || [];
-  _divisions      = await sb('GET', 'divisions?order=number.asc') || [];
+  const allDivs   = await sb('GET', 'divisions?select=id,number,name,day_of_play,start_time,pdf_path,session_id&order=number.asc') || [];
   _hostDivisions  = await sb('GET', 'host_divisions?select=host_id,division_id') || [];
+  const sid = await currentSessionId(allDivs);
+  _divisions = sid == null ? allDivs : allDivs.filter(d => d.session_id === sid);
 }
 
 /* ── Routing ────────────────────────────────── */
