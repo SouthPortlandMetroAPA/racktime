@@ -215,6 +215,19 @@
     font-weight: 600; margin: 4px 4px 8px;
   }
 
+  /* Week-by-week schedule view */
+  .wk-view { margin-top: 4px; }
+  .wk-note { font-size: 0.78rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin: 2px 4px 10px; }
+  .wk-week { border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
+  .wk-hdr { display: flex; align-items: baseline; gap: 10px; padding: 8px 12px; background: #f3f4f6; }
+  .wk-num { font-weight: 800; font-size: 0.98rem; }
+  .wk-date { font-size: 0.86rem; color: var(--muted); font-weight: 600; }
+  .wk-match { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-top: 1px solid #f1f3f5; font-size: 0.92rem; flex-wrap: wrap; }
+  .wk-home, .wk-away { font-weight: 700; }
+  .wk-vs { color: var(--muted); font-size: 0.78rem; font-weight: 600; }
+  .wk-bye { color: #9aa1a9; font-weight: 600; }
+  .wk-flag { font-size: 0.7rem; font-weight: 700; color: #92400e; background: #fef3c7; border-radius: 999px; padding: 1px 7px; margin-left: 4px; }
+
   /* Empty state */
   .empty {
     text-align: center;
@@ -639,14 +652,91 @@ function renderPdf(root, slug, divId) {
     + '</div>'
     + tabsHtml
     + '<div class="viewer-actions">'
-    +   '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF in new tab</a>'
+    +   '<button class="btn" id="rktWeekBtn" type="button" onclick="rktToggleWeek(' + active.id + ')">\u{1F4C5} Week by week</button>'
+    +   '<a class="btn outline" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF</a>'
     +   '<a class="btn outline" href="' + esc(url) + '" download>Download</a>'
     + '</div>'
     + '<div id="pdfPages" class="pdf-pages">'
     +   '<div class="pdf-loading"><div class="pdf-spinner"></div><div>Rendering PDF&hellip;</div></div>'
     + '</div>'
+    + '<div id="weekView" class="wk-view" style="display:none"></div>'
     + '<p class="pdf-label">If the PDF doesn’t load, use the Open or Download buttons.</p>';
   renderPdfInto(document.getElementById('pdfPages'), url);
+}
+
+/* ── Week-by-week schedule view (from slate.matches) ────────────────
+ * The easy-to-read alternative to the PDF: the division's schedule as a
+ * Week / Date / Home-vs-Away table. NOTE: this is the FULL division
+ * schedule. Matches are not mapped to individual host venues in the data,
+ * so it can't be narrowed to only this location's nights. The public site
+ * carries RACKTIME division ids; slate.matches is keyed by SLATE division
+ * ids, so we map across by (session_id, number). All reads are anon. */
+async function sbSlate(path) {
+  const r = await fetch(SB_URL + '/rest/v1/' + path, { headers: HEADERS_SLATE });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+function rktFmtDay(iso) {
+  if (!iso) return '';
+  const d = new Date(iso + 'T12:00:00');
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+}
+function rktToggleWeek(divId) {
+  const wv = document.getElementById('weekView');
+  const pp = document.getElementById('pdfPages');
+  const btn = document.getElementById('rktWeekBtn');
+  if (!wv || !pp || !btn) return;
+  const showingWeek = wv.style.display !== 'none';
+  if (showingWeek) {
+    wv.style.display = 'none'; pp.style.display = ''; btn.textContent = '\u{1F4C5} Week by week';
+  } else {
+    pp.style.display = 'none'; wv.style.display = ''; btn.textContent = '\u{1F4C4} PDF view';
+    if (!wv.dataset.loaded) {
+      wv.dataset.loaded = '1';
+      const div = _divisions.find(x => x.id === divId);
+      rktRenderWeekView(wv, div);
+    }
+  }
+}
+async function rktRenderWeekView(container, div) {
+  container.innerHTML = '<div class="pdf-loading"><div class="pdf-spinner"></div><div>Loading schedule…</div></div>';
+  try {
+    if (!div) throw new Error('division not found');
+    const sd = await sbSlate('divisions?select=id&session_id=eq.' + div.session_id
+      + '&division_number=eq.' + encodeURIComponent(div.number) + '&limit=1');
+    if (!sd.length) { container.innerHTML = '<div class="empty"><div class="empty-title">No readable schedule yet</div><div class="empty-msg">This division’s schedule hasn’t been imported into the readable view. Use the PDF.</div></div>'; return; }
+    const matches = await sbSlate('matches?select=week_number,scheduled_date,row_type,home_team_id,away_team_id,rescheduled,rescheduled_to,forfeit&division_id=eq.' + sd[0].id + '&order=week_number.asc,match_index.asc');
+    if (!matches.length) { container.innerHTML = '<div class="empty"><div class="empty-title">No schedule data</div><div class="empty-msg">Use the PDF for now.</div></div>'; return; }
+    const teams = await sbSlate('teams?select=id,team_number,team_name&division_id=eq.' + sd[0].id);
+    const nameById = {};
+    teams.forEach(function (t) { nameById[t.id] = t.team_name || ('#' + t.team_number); });
+    const byWeek = new Map();
+    matches.forEach(function (m) { if (!byWeek.has(m.week_number)) byWeek.set(m.week_number, []); byWeek.get(m.week_number).push(m); });
+    const weeks = [...byWeek.keys()].sort(function (a, b) { return a - b; });
+    let html = '<div class="wk-note">Full division schedule</div>';
+    weeks.forEach(function (wk) {
+      const rows = byWeek.get(wk);
+      const date = rktFmtDay(rows[0] && rows[0].scheduled_date);
+      html += '<div class="wk-week"><div class="wk-hdr"><span class="wk-num">Week ' + wk + '</span>'
+        + (date ? '<span class="wk-date">' + esc(date) + '</span>' : '') + '</div>';
+      rows.forEach(function (m) {
+        const isBye = (m.row_type || '').toLowerCase().indexOf('bye') >= 0 || !m.home_team_id || !m.away_team_id;
+        if (isBye) {
+          const t = nameById[m.home_team_id] || nameById[m.away_team_id] || 'Team';
+          html += '<div class="wk-match wk-bye">' + esc(t) + ' — Bye</div>';
+        } else {
+          const flags = (m.forfeit ? '<span class="wk-flag">forfeit</span>' : '')
+            + (m.rescheduled ? '<span class="wk-flag">resched' + (m.rescheduled_to ? ' → ' + esc(rktFmtDay(m.rescheduled_to)) : '') + '</span>' : '');
+          html += '<div class="wk-match"><span class="wk-home">' + esc(nameById[m.home_team_id] || '?') + '</span>'
+            + '<span class="wk-vs">vs</span><span class="wk-away">' + esc(nameById[m.away_team_id] || '?') + '</span>' + flags + '</div>';
+        }
+      });
+      html += '</div>';
+    });
+    container.innerHTML = html;
+  } catch (e) {
+    container.innerHTML = '<div class="empty"><div class="empty-title">Couldn’t load the schedule</div><div class="empty-msg">' + esc(e.message || 'error') + ' — use the PDF instead.</div></div>';
+  }
 }
 
 /* ── PDF rendering (pdf.js → canvas) ────────────────────────
