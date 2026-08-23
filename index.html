@@ -232,6 +232,8 @@
   .wk-tbtn.active { background: var(--accent, #0046cc); color: #fff; border-color: var(--accent, #0046cc); }
   .wk-match.wk-athere { background: #eef5ff; }
   .wk-here { font-size: 0.7rem; font-weight: 800; color: #0046cc; background: #dbe8ff; border-radius: 999px; padding: 1px 7px; margin-left: 4px; }
+  .wk-loc { font-size: 0.7rem; font-weight: 700; color: #4b5563; background: #f1f3f5; border-radius: 999px; padding: 1px 8px; margin-left: 4px; }
+  .wk-title { font-size: 1.1rem; font-weight: 800; margin: 22px 4px 10px; }
 
   /* Empty state */
   .empty {
@@ -657,16 +659,17 @@ function renderPdf(root, slug, divId) {
     + '</div>'
     + tabsHtml
     + '<div class="viewer-actions">'
-    +   '<button class="btn" id="rktWeekBtn" type="button" onclick="rktToggleWeek(' + active.id + ',\'' + esc(slug) + '\')">\u{1F4C5} Week by week</button>'
-    +   '<a class="btn outline" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF</a>'
+    +   '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF in new tab</a>'
     +   '<a class="btn outline" href="' + esc(url) + '" download>Download</a>'
     + '</div>'
     + '<div id="pdfPages" class="pdf-pages">'
     +   '<div class="pdf-loading"><div class="pdf-spinner"></div><div>Rendering PDF&hellip;</div></div>'
     + '</div>'
-    + '<div id="weekView" class="wk-view" style="display:none"></div>'
-    + '<p class="pdf-label">If the PDF doesn’t load, use the Open or Download buttons.</p>';
+    + '<p class="pdf-label">If the PDF doesn’t load, use the Open or Download buttons.</p>'
+    + '<h3 class="wk-title">\u{1F4C5} Week by week</h3>'
+    + '<div id="weekView" class="wk-view"></div>';
   renderPdfInto(document.getElementById('pdfPages'), url);
+  rktRenderWeekView(document.getElementById('weekView'), active, slug);
 }
 
 /* ── Week-by-week schedule view (from slate.matches) ────────────────
@@ -685,23 +688,6 @@ function rktFmtDay(iso) {
   if (!iso) return '';
   const d = new Date(iso + 'T12:00:00');
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
-}
-function rktToggleWeek(divId, hostSlug) {
-  const wv = document.getElementById('weekView');
-  const pp = document.getElementById('pdfPages');
-  const btn = document.getElementById('rktWeekBtn');
-  if (!wv || !pp || !btn) return;
-  const showingWeek = wv.style.display !== 'none';
-  if (showingWeek) {
-    wv.style.display = 'none'; pp.style.display = ''; btn.textContent = '\u{1F4C5} Week by week';
-  } else {
-    pp.style.display = 'none'; wv.style.display = ''; btn.textContent = '\u{1F4C4} PDF view';
-    if (!wv.dataset.loaded) {
-      wv.dataset.loaded = '1';
-      const div = _divisions.find(x => x.id === divId);
-      rktRenderWeekView(wv, div, hostSlug);
-    }
-  }
 }
 function rktNormVenue(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
 /* Parse the team directory at the bottom of the schedule PDF: team_number ->
@@ -748,7 +734,7 @@ async function rktRenderWeekView(container, div, hostSlug) {
     const hostNorm = rktNormVenue(host && host.name);
     const hereTeams = new Set();
     Object.keys(teamHost).forEach(function (tn) { if (hostNorm && rktNormVenue(teamHost[tn]) === hostNorm) hereTeams.add(tn); });
-    container._wk = { matches: matches, nameById: nameById, numById: numById, hereTeams: hereTeams, hostName: (host && host.name) || 'this location', mode: hereTeams.size ? 'here' : 'all' };
+    container._wk = { matches: matches, nameById: nameById, numById: numById, hereTeams: hereTeams, teamHost: teamHost, hostName: (host && host.name) || 'this location', mode: 'all' };
     rktWkRender(container);
   } catch (e) {
     container.innerHTML = '<div class="empty"><div class="empty-title">Couldn’t load the schedule</div><div class="empty-msg">' + esc(e.message || 'error') + ' — use the PDF instead.</div></div>';
@@ -787,8 +773,13 @@ function rktWkRender(container) {
       if (isBye) {
         html += '<div class="wk-match wk-bye">' + esc(w.nameById[m.home_team_id] || w.nameById[m.away_team_id] || 'Team') + ' — Bye</div>';
       } else {
-        const atHere = w.hereTeams.has(w.numById[m.home_team_id]);
-        const flags = (atHere && !here ? '<span class="wk-here">\u{1F4CD} here</span>' : '')
+        const homeNum = w.numById[m.home_team_id];
+        const atHere = w.hereTeams.has(homeNum);
+        const venue = w.teamHost[homeNum];
+        const locPill = atHere
+          ? '<span class="wk-here">\u{1F4CD} here</span>'
+          : (venue ? '<span class="wk-loc">' + esc(venue) + '</span>' : '');
+        const flags = locPill
           + (m.forfeit ? '<span class="wk-flag">forfeit</span>' : '')
           + (m.rescheduled ? '<span class="wk-flag">resched' + (m.rescheduled_to ? ' → ' + esc(rktFmtDay(m.rescheduled_to)) : '') + '</span>' : '');
         html += '<div class="wk-match' + (atHere ? ' wk-athere' : '') + '"><span class="wk-home">' + esc(w.nameById[m.home_team_id] || '?') + '</span>'
