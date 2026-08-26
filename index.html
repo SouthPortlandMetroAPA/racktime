@@ -226,6 +226,7 @@
   .wk-home, .wk-away { font-weight: 700; }
   .wk-vs { color: var(--muted); font-size: 0.78rem; font-weight: 600; }
   .wk-bye { color: #9aa1a9; font-weight: 600; }
+  .wk-none { color: #9aa1a9; font-weight: 600; font-style: italic; justify-content: center; }
   .wk-flag { font-size: 0.7rem; font-weight: 700; color: #92400e; background: #fef3c7; border-radius: 999px; padding: 1px 7px; margin-left: 4px; }
   .wk-toggle { display: flex; gap: 6px; margin: 2px 2px 12px; }
   .wk-tbtn { font: inherit; font-size: 0.84rem; font-weight: 700; padding: 6px 12px; border-radius: 999px; border: 1.5px solid var(--border-strong); background: #fff; color: var(--muted); cursor: pointer; }
@@ -233,6 +234,18 @@
   .wk-match.wk-athere { background: #eef5ff; }
   .wk-here { font-size: 0.7rem; font-weight: 800; color: #0046cc; background: #dbe8ff; border-radius: 999px; padding: 1px 7px; margin-left: 4px; }
   .wk-loc { font-size: 0.7rem; font-weight: 700; color: #4b5563; background: #f1f3f5; border-radius: 999px; padding: 1px 8px; margin-left: 4px; }
+  /* team-name roster hover */
+  .wk-tname { position: relative; cursor: help; border-bottom: 1px dotted #b8c0c8; outline: none; }
+  .wk-tip { position: absolute; z-index: 40; left: 0; top: 100%; margin-top: 6px; min-width: 200px; max-width: 280px;
+    background: #fff; border: 1px solid var(--border-strong, #d0d5da); border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.16);
+    padding: 9px 11px; display: none; font-weight: 500; font-size: 0.82rem; white-space: normal; text-align: left; }
+  .wk-tname:hover .wk-tip, .wk-tname:focus .wk-tip, .wk-tname:focus-within .wk-tip { display: block; }
+  .wk-tip-h { display: block; font-weight: 800; font-size: 0.8rem; margin-bottom: 5px; color: var(--accent, #0046cc); }
+  .wk-rrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 0; line-height: 1.35; }
+  .wk-rname { font-weight: 600; color: #1f2937; }
+  .wk-cap { flex: none; font-size: 0.6rem; font-weight: 800; text-transform: uppercase; letter-spacing: .03em;
+    color: #b91c1c; background: #fee2e2; border-radius: 999px; padding: 1px 6px; }
+  .wk-cocap { color: #0046cc; background: #dbe8ff; }
   .wk-title { font-size: 1.1rem; font-weight: 800; margin: 22px 4px 10px; }
 
   /* Empty state */
@@ -728,13 +741,20 @@ async function rktRenderWeekView(container, div, hostSlug) {
     const teams = await sbSlate('teams?select=id,team_number,team_name&division_id=eq.' + sd[0].id);
     const nameById = {}, numById = {};
     teams.forEach(function (t) { nameById[t.id] = t.team_name || ('#' + t.team_number); numById[t.id] = String(parseInt(t.team_number, 10)); });
+    // roster per team (names + captain role only — no contact info), for the team-name hover
+    const rosterByTeam = {};
+    try {
+      const rr = await fetch(SB_URL + '/rest/v1/rpc/racktime_division_roster',
+        { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json', 'Content-Profile': 'slate' }, HEADERS_SLATE), body: JSON.stringify({ p_division_id: sd[0].id }) });
+      if (rr.ok) (await rr.json()).forEach(function (m) { (rosterByTeam[m.team_id] = rosterByTeam[m.team_id] || []).push(m); });
+    } catch (e) { /* hover just won't show — non-fatal */ }
     // team -> host venue, from the PDF directory; then which teams host HERE.
     const host = _hosts.find(function (x) { return x.slug === hostSlug; });
     const teamHost = div.pdf_path ? await rktPdfTeamHosts(pdfPublicUrl(div.pdf_path)) : {};
     const hostNorm = rktNormVenue(host && host.name);
     const hereTeams = new Set();
     Object.keys(teamHost).forEach(function (tn) { if (hostNorm && rktNormVenue(teamHost[tn]) === hostNorm) hereTeams.add(tn); });
-    container._wk = { matches: matches, nameById: nameById, numById: numById, hereTeams: hereTeams, teamHost: teamHost, hostName: (host && host.name) || 'this location', mode: 'all' };
+    container._wk = { matches: matches, nameById: nameById, numById: numById, hereTeams: hereTeams, teamHost: teamHost, rosterByTeam: rosterByTeam, hostName: (host && host.name) || 'this location', mode: 'here' };
     rktWkRender(container);
   } catch (e) {
     container.innerHTML = '<div class="empty"><div class="empty-title">Couldn’t load the schedule</div><div class="empty-msg">' + esc(e.message || 'error') + ' — use the PDF instead.</div></div>';
@@ -744,6 +764,24 @@ function rktWkSetMode(mode) {
   const c = document.getElementById('weekView'); if (!c || !c._wk) return;
   c._wk.mode = mode; rktWkRender(c);
 }
+/* A team name that reveals its roster on hover/focus. Roster = first "nick" last
+ * with a Captain / Co-Captain moniker; names + role only (no contact info). */
+function rktTeamCell(w, teamId, cls) {
+  const nm = esc(w.nameById[teamId] || '?');
+  const roster = w.rosterByTeam && w.rosterByTeam[teamId];
+  if (!roster || !roster.length) return '<span class="' + cls + '">' + nm + '</span>';
+  const lines = roster.map(function (pl) {
+    const first = esc((pl.first_name || '').trim());
+    const nick = pl.nickname ? ' “' + esc(pl.nickname.trim()) + '”' : '';
+    const last = pl.last_name ? ' ' + esc(pl.last_name.trim()) : '';
+    const rl = (pl.role || '').toLowerCase();
+    const mon = rl === 'captain' ? '<span class="wk-cap">Captain</span>'
+      : (rl === 'co-captain' ? '<span class="wk-cap wk-cocap">Co-Captain</span>' : '');
+    return '<span class="wk-rrow"><span class="wk-rname">' + (first + nick + last).trim() + '</span>' + mon + '</span>';
+  }).join('');
+  return '<span class="' + cls + ' wk-tname" tabindex="0">' + nm
+    + '<span class="wk-tip"><span class="wk-tip-h">' + nm + '</span>' + lines + '</span></span>';
+}
 function rktWkRender(container) {
   const w = container._wk;
   const canHere = w.hereTeams.size > 0;
@@ -752,7 +790,11 @@ function rktWkRender(container) {
   const rows = here ? w.matches.filter(function (m) { return w.hereTeams.has(w.numById[m.home_team_id]); }) : w.matches;
   const byWeek = new Map();
   rows.forEach(function (m) { if (!byWeek.has(m.week_number)) byWeek.set(m.week_number, []); byWeek.get(m.week_number).push(m); });
-  const weeks = [...byWeek.keys()].sort(function (a, b) { return a - b; });
+  // full-division week set (with a date per week) so the host view can list EVERY
+  // week — including ones this location doesn't host — as "no matches scheduled".
+  const allByWeek = new Map();
+  w.matches.forEach(function (m) { if (!allByWeek.has(m.week_number)) allByWeek.set(m.week_number, []); allByWeek.get(m.week_number).push(m); });
+  const weeks = (here ? [...allByWeek.keys()] : [...byWeek.keys()]).sort(function (a, b) { return a - b; });
   let html = '';
   if (canHere) {
     html += '<div class="wk-toggle">'
@@ -764,14 +806,18 @@ function rktWkRender(container) {
   }
   if (!weeks.length) { html += '<div class="empty"><div class="empty-msg">No matches at this location.</div></div>'; container.innerHTML = html; return; }
   weeks.forEach(function (wk) {
-    const wkRows = byWeek.get(wk);
-    const date = rktFmtDay(wkRows[0] && wkRows[0].scheduled_date);
+    const wkRows = byWeek.get(wk) || [];
+    // date comes from a match this week — the host's own row if there is one, else any division match
+    const dateSrc = wkRows[0] || (allByWeek.get(wk) || [])[0];
+    const date = rktFmtDay(dateSrc && dateSrc.scheduled_date);
     html += '<div class="wk-week"><div class="wk-hdr"><span class="wk-num">Week ' + wk + '</span>'
       + (date ? '<span class="wk-date">' + esc(date) + '</span>' : '') + '</div>';
+    if (!wkRows.length) { html += '<div class="wk-match wk-none">— no matches scheduled —</div></div>'; return; }
     wkRows.forEach(function (m) {
       const isBye = (m.row_type || '').toLowerCase().indexOf('bye') >= 0 || !m.home_team_id || !m.away_team_id;
       if (isBye) {
-        html += '<div class="wk-match wk-bye">' + esc(w.nameById[m.home_team_id] || w.nameById[m.away_team_id] || 'Team') + ' — Bye</div>';
+        const byeId = m.home_team_id || m.away_team_id;
+        html += '<div class="wk-match wk-bye">' + rktTeamCell(w, byeId, 'wk-byename') + ' — Bye</div>';
       } else {
         const homeNum = w.numById[m.home_team_id];
         const atHere = w.hereTeams.has(homeNum);
@@ -782,8 +828,8 @@ function rktWkRender(container) {
         const flags = locPill
           + (m.forfeit ? '<span class="wk-flag">forfeit</span>' : '')
           + (m.rescheduled ? '<span class="wk-flag">resched' + (m.rescheduled_to ? ' → ' + esc(rktFmtDay(m.rescheduled_to)) : '') + '</span>' : '');
-        html += '<div class="wk-match' + (atHere ? ' wk-athere' : '') + '"><span class="wk-home">' + esc(w.nameById[m.home_team_id] || '?') + '</span>'
-          + '<span class="wk-vs">vs</span><span class="wk-away">' + esc(w.nameById[m.away_team_id] || '?') + '</span>' + flags + '</div>';
+        html += '<div class="wk-match' + (atHere ? ' wk-athere' : '') + '">' + rktTeamCell(w, m.home_team_id, 'wk-home')
+          + '<span class="wk-vs">vs</span>' + rktTeamCell(w, m.away_team_id, 'wk-away') + flags + '</div>';
       }
     });
     html += '</div>';
