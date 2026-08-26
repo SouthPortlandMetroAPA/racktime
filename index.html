@@ -218,8 +218,12 @@
   /* Week-by-week schedule view */
   .wk-view { margin-top: 4px; }
   .wk-note { font-size: 0.78rem; color: var(--muted); font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; margin: 2px 4px 10px; }
-  .wk-week { border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; overflow: hidden; }
-  .wk-hdr { display: flex; align-items: baseline; gap: 10px; padding: 8px 12px; background: #f3f4f6; }
+  /* NOTE: no overflow:hidden here. It used to clip the header background to the
+     rounded corners, but it also clipped the roster tooltip (which is taller
+     than a week block), so the hover showed a sliver and nothing else. The
+     header rounds its own top corners instead. */
+  .wk-week { border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; }
+  .wk-hdr { display: flex; align-items: baseline; gap: 10px; padding: 8px 12px; background: #f3f4f6; border-radius: 9px 9px 0 0; }
   .wk-num { font-weight: 800; font-size: 0.98rem; }
   .wk-date { font-size: 0.86rem; color: var(--muted); font-weight: 600; }
   .wk-match { display: flex; align-items: center; gap: 8px; padding: 7px 12px; border-top: 1px solid #f1f3f5; font-size: 0.92rem; flex-wrap: wrap; }
@@ -235,7 +239,9 @@
   .wk-here { font-size: 0.7rem; font-weight: 800; color: #0046cc; background: #dbe8ff; border-radius: 999px; padding: 1px 7px; margin-left: 4px; }
   .wk-loc { font-size: 0.7rem; font-weight: 700; color: #4b5563; background: #f1f3f5; border-radius: 999px; padding: 1px 8px; margin-left: 4px; }
   /* team-name roster hover */
-  .wk-tname { position: relative; cursor: help; border-bottom: 1px dotted #b8c0c8; outline: none; }
+  /* cursor:pointer, NOT help — help renders as an arrow+question-mark, which
+     read as "a question mark instead of the roster" when the tip was clipped. */
+  .wk-tname { position: relative; cursor: pointer; border-bottom: 1px dotted #b8c0c8; outline: none; }
   .wk-tip { position: absolute; z-index: 40; left: 0; top: 100%; margin-top: 6px; min-width: 200px; max-width: 280px;
     background: #fff; border: 1px solid var(--border-strong, #d0d5da); border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.16);
     padding: 9px 11px; display: none; font-weight: 500; font-size: 0.82rem; white-space: normal; text-align: left; }
