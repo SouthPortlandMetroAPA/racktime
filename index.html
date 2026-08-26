@@ -677,6 +677,11 @@ function renderPdf(root, slug, divId) {
     +   (dt ? '<div class="sub">' + esc(dt) + '</div>' : '')
     + '</div>'
     + tabsHtml
+    // Week-by-week goes ABOVE the PDF: it is the readable view players actually
+    // want, and the PDF is the fallback/printable underneath it.
+    + '<h3 class="wk-title">\u{1F4C5} Week by week</h3>'
+    + '<div id="weekView" class="wk-view"></div>'
+    + '<h3 class="wk-title">\u{1F4C4} Printable PDF</h3>'
     + '<div class="viewer-actions">'
     +   '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF in new tab</a>'
     +   '<a class="btn outline" href="' + esc(url) + '" download>Download</a>'
@@ -684,9 +689,7 @@ function renderPdf(root, slug, divId) {
     + '<div id="pdfPages" class="pdf-pages">'
     +   '<div class="pdf-loading"><div class="pdf-spinner"></div><div>Rendering PDF&hellip;</div></div>'
     + '</div>'
-    + '<p class="pdf-label">If the PDF doesn’t load, use the Open or Download buttons.</p>'
-    + '<h3 class="wk-title">\u{1F4C5} Week by week</h3>'
-    + '<div id="weekView" class="wk-view"></div>';
+    + '<p class="pdf-label">If the PDF doesn’t load, use the Open or Download buttons.</p>';
   renderPdfInto(document.getElementById('pdfPages'), url);
   rktRenderWeekView(document.getElementById('weekView'), active, slug);
 }
