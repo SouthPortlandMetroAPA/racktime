@@ -712,6 +712,44 @@ function rktFmtDay(iso) {
   return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
 }
 function rktNormVenue(s) { return (s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+/* Fill map[team] = venue, recovering rows where a long team name ran into the
+   venue column and pdf.js emitted both as one text item.
+
+   Column geometry alone loses those rows silently, which is what hid
+   DrinkingTeamW/PoolProblem's venue and stopped its home matches being
+   recognised as played at Canton Phoenix. Same failure family as escape
+   0827-matchfees-longname: never trust a column boundary against free text of
+   unbounded length. */
+function rktRecoverVenues(dirRows, map) {
+  const keyOf = (r) => rktNormVenue((r.addr && r.addr.s) || '') + '|' + ((r.phone && r.phone.s) || '');
+  const byLocation = {};
+  const known = [];
+  for (const r of dirRows) {
+    if (!r.venue) continue;
+    map[r.team] = r.venue.s;
+    const k = keyOf(r);
+    if (k !== '|') byLocation[k] = r.venue.s;
+    if (known.indexOf(r.venue.s) < 0) known.push(r.venue.s);
+  }
+  for (const r of dirRows) {
+    if (r.venue) continue;
+    /* 1. A sibling at the same address and phone — an identity match, not a
+          string guess. Teams sharing a venue share its address line. */
+    const hit = byLocation[keyOf(r)];
+    if (hit) { map[r.team] = hit; continue; }
+    /* 2. The merged cell ends with a venue seen elsewhere on this page. */
+    const merged = (r.nameCell && r.nameCell.s) || '';
+    let best = null;
+    for (const v of known) {
+      if (merged.length > v.length && merged.slice(-v.length) === v
+          && (!best || v.length > best.length)) best = v;
+    }
+    if (best) { map[r.team] = best; continue; }
+    /* Leave it blank and say so. A wrong venue sends people to the wrong bar,
+       which is worse than no venue at all. */
+    try { console.warn('[racktime] no venue for team ' + r.team + ' — directory row: ' + JSON.stringify(merged)); } catch (e) {}
+  }
+}
 /* Parse the team directory at the bottom of the schedule PDF: team_number ->
  * host venue name. This is the only place the team's home venue lives, so it's
  * what lets us pick out the matches played AT this location. */
@@ -728,12 +766,22 @@ async function rktPdfTeamHosts(url) {
       items.sort((a, b) => b.y - a.y || a.x - b.x);
       const rows = [];
       for (const it of items) { let r = rows.find(rr => Math.abs(rr.y - it.y) <= 3); if (!r) { r = { y: it.y, cells: [] }; rows.push(r); } r.cells.push(it); }
+      /* Collect the rows first. A row whose venue is missing can often be
+         resolved from a SIBLING row at the same address, so no row can be
+         decided in isolation. */
+      const dirRows = [];
       for (const r of rows) {
         const c = r.cells.sort((a, b) => a.x - b.x);
         if (!c[0] || !/^\d{4,6}$/.test(c[0].s)) continue;   // directory rows start with the 5-digit team number
-        const venue = c.find(x => x.x >= 150 && x.x < 272);  // venue column
-        if (venue) map[String(parseInt(c[0].s, 10))] = venue.s;
+        dirRows.push({
+          team:   String(parseInt(c[0].s, 10)),
+          nameCell: c.find(x => x.x >= 40 && x.x < 150) || null,
+          venue:  c.find(x => x.x >= 150 && x.x < 272) || null,   // venue column
+          addr:   c.find(x => x.x >= 272 && x.x < 400) || null,
+          phone:  c.find(x => x.x >= 500) || null
+        });
       }
+      rktRecoverVenues(dirRows, map);
     }
   } catch (e) { /* fall back to full schedule */ }
   return map;
