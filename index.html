@@ -671,26 +671,17 @@ function renderPdf(root, slug, divId) {
       + '<div class="empty"><div class="empty-title">PDF not uploaded yet</div></div>';
     return;
   }
-  const url = pdfPublicUrl(active.pdf_path);
+  /* 1.53 (2026-12-14): the PDF is no longer shown, linked or fetched. The schedule print carries a
+     person's name and phone in its footer ("Division Rep"), so the `racktime` storage bucket was made
+     PRIVATE and this page stopped reading it. Only the week-by-week view remains. Do not bring the
+     viewer back: a public page must not serve these files. */
   root.innerHTML = '<a class="crumb" onclick="goHost(\'' + esc(slug) + '\')">← ' + esc(h.name) + '</a>'
     + '<div class="host-header"><h2>' + esc(title) + '</h2>'
     +   (dt ? '<div class="sub">' + esc(dt) + '</div>' : '')
     + '</div>'
     + tabsHtml
-    // Week-by-week goes ABOVE the PDF: it is the readable view players actually
-    // want, and the PDF is the fallback/printable underneath it.
     + '<h3 class="wk-title">\u{1F4C5} Week by week</h3>'
-    + '<div id="weekView" class="wk-view"></div>'
-    + '<h3 class="wk-title">\u{1F4C4} Printable PDF</h3>'
-    + '<div class="viewer-actions">'
-    +   '<a class="btn" href="' + esc(url) + '" target="_blank" rel="noopener">Open PDF in new tab</a>'
-    +   '<a class="btn outline" href="' + esc(url) + '" download>Download</a>'
-    + '</div>'
-    + '<div id="pdfPages" class="pdf-pages">'
-    +   '<div class="pdf-loading"><div class="pdf-spinner"></div><div>Rendering PDF&hellip;</div></div>'
-    + '</div>'
-    + '<p class="pdf-label">If the PDF doesn’t load, use the Open or Download buttons.</p>';
-  renderPdfInto(document.getElementById('pdfPages'), url);
+    + '<div id="weekView" class="wk-view"></div>';
   rktRenderWeekView(document.getElementById('weekView'), active, slug);
 }
 
@@ -792,9 +783,9 @@ async function rktRenderWeekView(container, div, hostSlug) {
     if (!div) throw new Error('division not found');
     const sd = await sbSlate('divisions?select=id&session_id=eq.' + div.session_id
       + '&division_number=eq.' + encodeURIComponent(div.number) + '&limit=1');
-    if (!sd.length) { container.innerHTML = '<div class="empty"><div class="empty-title">No readable schedule yet</div><div class="empty-msg">This division’s schedule hasn’t been imported into the readable view. Use the PDF.</div></div>'; return; }
+    if (!sd.length) { container.innerHTML = '<div class="empty"><div class="empty-title">No readable schedule yet</div><div class="empty-msg">This division’s schedule hasn’t been imported into the readable view yet.</div></div>'; return; }
     const matches = await sbSlate('matches?select=week_number,scheduled_date,row_type,home_team_id,away_team_id,rescheduled,rescheduled_to,forfeit&division_id=eq.' + sd[0].id + '&order=week_number.asc,match_index.asc');
-    if (!matches.length) { container.innerHTML = '<div class="empty"><div class="empty-title">No schedule data</div><div class="empty-msg">Use the PDF for now.</div></div>'; return; }
+    if (!matches.length) { container.innerHTML = '<div class="empty"><div class="empty-title">No schedule data</div><div class="empty-msg">Check back soon.</div></div>'; return; }
     const teams = await sbSlate('teams?select=id,team_number,team_name&division_id=eq.' + sd[0].id);
     const nameById = {}, numById = {};
     teams.forEach(function (t) { nameById[t.id] = t.team_name || ('#' + t.team_number); numById[t.id] = String(parseInt(t.team_number, 10)); });
@@ -807,14 +798,17 @@ async function rktRenderWeekView(container, div, hostSlug) {
     } catch (e) { /* hover just won't show — non-fatal */ }
     // team -> host venue, from the PDF directory; then which teams host HERE.
     const host = _hosts.find(function (x) { return x.slug === hostSlug; });
-    const teamHost = div.pdf_path ? await rktPdfTeamHosts(pdfPublicUrl(div.pdf_path)) : {};
+    /* 1.53: the team -> venue map used to be read out of the public PDF in the visitor's browser.
+       The PDFs are private now, so there is no map and the view is always the full division.
+       ("At this location" returns with the replacement app, which stores venues instead of PDFs.) */
+    const teamHost = {};
     const hostNorm = rktNormVenue(host && host.name);
     const hereTeams = new Set();
     Object.keys(teamHost).forEach(function (tn) { if (hostNorm && rktNormVenue(teamHost[tn]) === hostNorm) hereTeams.add(tn); });
     container._wk = { matches: matches, nameById: nameById, numById: numById, hereTeams: hereTeams, teamHost: teamHost, rosterByTeam: rosterByTeam, hostName: (host && host.name) || 'this location', mode: 'here' };
     rktWkRender(container);
   } catch (e) {
-    container.innerHTML = '<div class="empty"><div class="empty-title">Couldn’t load the schedule</div><div class="empty-msg">' + esc(e.message || 'error') + ' — use the PDF instead.</div></div>';
+    container.innerHTML = '<div class="empty"><div class="empty-title">Couldn’t load the schedule</div><div class="empty-msg">' + esc(e.message || 'error') + '</div></div>';
   }
 }
 function rktWkSetMode(mode) {
@@ -859,7 +853,7 @@ function rktWkRender(container) {
       + '<button type="button" class="wk-tbtn' + (here ? '' : ' active') + '" onclick="rktWkSetMode(\'all\')">Full division</button>'
       + '</div>';
   } else {
-    html += '<div class="wk-note">Full division schedule (couldn’t match this venue to teams)</div>';
+    html += '<div class="wk-note">Full division schedule</div>';
   }
   if (!weeks.length) { html += '<div class="empty"><div class="empty-msg">No matches at this location.</div></div>'; container.innerHTML = html; return; }
   weeks.forEach(function (wk) {
