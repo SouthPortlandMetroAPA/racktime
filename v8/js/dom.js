@@ -5,7 +5,7 @@
 // site/js for innerHTML and its relatives). Attributes are limited to the list below; `href` only takes
 // addresses inside this page, and the one address of the public page.
 
-const ATTRS = new Set(['class', 'id', 'type', 'title', 'for', 'value', 'role', 'accept', 'tabindex', 'name',
+const ATTRS = new Set(['class', 'id', 'type', 'title', 'for', 'value', 'role', 'accept', 'tabindex', 'name', 'autocomplete', 'inputmode', 'placeholder',
                        'aria-label', 'aria-selected', 'aria-pressed', 'aria-live', 'aria-current']);
 const FLAGS = new Set(['disabled', 'hidden', 'multiple', 'checked', 'selected']);
 

@@ -1,4 +1,8 @@
-// The public schedule page. Reads only; never asks for a sign-in.
+// The schedule page. Reads only.
+//
+// TWO WAYS TO BE HERE. While RackTime is open to everyone, everything is shown and nobody is asked to sign in. Once it is
+// private the service answers "sign in first", and this page shows a sign-in (js/host.js) and then only the locations that
+// sign-in is for. The service decides what is in an answer; this page only draws it. `?signin=1` shows the sign-in early.
 //
 // Everything the viewer picked is in the address (?host= venue, &d= division number, &session=, &view=all),
 // so Back works, a link can be shared, and a refresh of the data never loses their place.
@@ -7,6 +11,7 @@
 // every 45 seconds while it is on screen and reloads the session only when it moved.
 import { el, fill, empty } from './dom.js';
 import { get } from './gate.js';
+import { arrive, askScreen, stillAsking, pass, previewing, forget, signOut } from './host.js';
 import { openingSession, sessionKey, playsAt, weeksOf, todayIso, alike } from './pick.js';
 import { fmtUpdated, rktFmtDay, divDayTimeCmp, pairRoot, pairFormatLabel, groupDivisionsByPair, toTitle } from './copied.js';
 
@@ -18,6 +23,9 @@ let loaded = null;            // the session on screen, as the gatekeeper gave i
 let stamp = null;
 let looking = false;
 let failed = false;           // the last attempt to load did not get through
+let places = null;            // signed in: the locations this sign-in is for, [{ slug, name }]. Otherwise null
+let waiting = null;           // a sign-in screen is showing: 'ask' (the address) or 'link' (the Sign in button). Otherwise null
+let asBar = false;            // the last load went through a bar's sign-in
 
 const params = () => new URLSearchParams(location.search);
 function link(changes) {
@@ -53,32 +61,59 @@ let turn = 0;
 async function load() {
   const mine = ++turn;
   if (sessions && !inHand()) { failed = false; draw(); }          // take the other session off the screen at once
-  const list = await get('/v1/public/sessions');
+  const mineToo = pass();
+  let signedIn = !!mineToo;
+  if (!signedIn && params().has('signin')) return signIn();
+  let list = await get(signedIn ? '/v1/host/home' : '/v1/public/sessions', { pass: mineToo });
+  // A gatekeeper from before sign-ins has been put back: RackTime is open to everyone then, so show it that way.
+  if (signedIn && list.status === 404) { signedIn = false; list = await get('/v1/public/sessions'); }
   if (mine !== turn) return;
+  if (list.status === 401) {                                      // private and not signed in, or signed out from outside
+    if (!signedIn) return signIn('', true);
+    const was = previewing(); forget(); places = null; sessions = null; loaded = null; stamp = null;
+    if (was) return signIn('That preview is over.');
+    note = 'You’re signed out on this device.';
+    return load();
+  }
   if (list.status !== 200) return trouble();
-  sessions = list.data;
-  if (!wanted()) { loaded = null; stamp = null; failed = false; return draw(); }
+  waiting = null; asBar = signedIn; note = '';
+  places = signedIn ? list.data.places : null;
+  sessions = signedIn ? list.data.sessions : list.data;
+  drawWho();
+  if (!wanted()) { loaded = null; stamp = signedIn ? list.data.stamp : null; failed = false; return draw(); }
   if (!inHand()) { failed = false; draw(); }                     // say "loading" while the right one is fetched
-  const answer = await get('/v1/public/session?name=' + encodeURIComponent(wanted().name));
+  const answer = await get((signedIn ? '/v1/host' : '/v1/public') + '/session?name=' + encodeURIComponent(wanted().name), { pass: mineToo });
   if (mine !== turn) return;
   if (answer.status !== 200) return trouble();
   loaded = answer.data; stamp = answer.data.stamp; failed = false;
   draw();
 }
 
+let note = '';
+function signIn(words, closed) {
+  if (waiting === 'ask' && stillAsking(closed)) { note = ''; return; }
+  waiting = 'ask'; asBar = false; places = null; sessions = null; loaded = null; stamp = null;
+  drawWho(); drawSessions();
+  $('subline').textContent = 'Host-location schedule viewer'; document.title = 'RackTime';
+  askScreen(words || note, closed); note = '';
+}
+
 // The gatekeeper could not be reached. What is already on screen stays, if it is what the viewer asked
 // for; otherwise say so plainly.
 function trouble() {
   failed = true;
-  if (!inHand()) draw();
+  if (!inHand() && !waiting) draw();                              // a sign-in screen says for itself when it can't get through
 }
 
 async function look() {
-  if (document.hidden || looking) return;
+  if (document.hidden || looking || waiting === 'link') return;
   looking = true;
   try {
-    const now = await get('/v1/public/stamp');
-    if (now.status !== 200) trouble();
+    // At the sign-in: has RackTime been opened to everyone again, or has this browser signed in in another tab?
+    if (waiting) { if (!params().has('signin') && (pass() || (await get('/v1/public/stamp')).status === 200)) await load(); return; }
+    const now = await get(asBar ? '/v1/host/stamp' : '/v1/public/stamp', { pass: asBar ? pass() : null });
+    if (now.status === 401 || (asBar && now.status === 404)) await load();
+    else if (now.status !== 200) trouble();
     else if (!inHand() || now.data.stamp !== stamp) await load();
   } finally { looking = false; }
 }
@@ -94,18 +129,27 @@ function draw() {
 }
 function drawAll() {
   drawSessions();
-  const view = $('view'), slug = params().get('host'), number = params().get('d');
+  const view = $('view'), slug = params().get('host') || (places && places.length === 1 ? places[0].slug : null), number = params().get('d');
   $('subline').textContent = 'Host-location schedule viewer';
   document.title = 'RackTime';
   if (!inHand()) {
     if (failed) return fill(view, empty('📡', 'Can’t load the schedules right now', 'This page will keep trying. Check your connection if it goes on.'));
-    if (sessions && !sessions.length) return fill(view, empty('📅', 'No schedules yet', 'Check back once this session’s schedules are posted.'));
+    if (sessions && !sessions.length) return fill(view, empty('📅', places ? 'Nothing at your location yet' : 'No schedules yet', 'Check back once this session’s schedules are posted.'));
     if (sessions && !wanted()) return fill(view, empty('🤷', 'That session isn’t here', 'The link may be old or mistyped.',
       el('p', { class: 'empty-more' }, go({ session: null, d: null, view: null }, { class: 'btn' }, 'See the current session'))));
     return fill(view, empty('⏳', 'Loading schedules…'));
   }
   if (!slug) return drawVenues(view);
   const venue = loaded.venues.find(v => v.slug === slug);
+  if (places && !venue) {
+    const own = places.find(p => p.slug === slug), like = own ? [] : alike(slug, places);
+    if (like.length === 1) {                                            // an old name of one of theirs, on a printed code perhaps
+      const p = params(); p.set('host', like[0].slug); history.replaceState(null, '', '?' + p);
+      return drawAll();
+    }
+    return fill(view, back(), own ? empty('📄', own.name, 'Nothing here this session.') : empty('🔒', 'This isn’t one of your locations', 'Or the link is old. This sign-in is for:',
+      places.map(p => el('p', { class: 'empty-more' }, go({ host: p.slug, d: null, view: null }, { class: 'btn outline' }, p.name)))));
+  }
   if (!venue) {
     const like = alike(slug, loaded.venues);
     return fill(view, back(), empty('🤷', 'Host not found', 'It has no schedule this session, or the link is old.',
@@ -121,7 +165,21 @@ function drawAll() {
   drawVenue(view, venue, here);
 }
 
-const back = () => go({ host: null, d: null, view: null }, { class: 'crumb' }, '← All hosts');
+// With one location there is no list to go back to.
+const back = () => places && places.length < 2 ? null : go({ host: null, d: null, view: null }, { class: 'crumb' }, places ? '← Your locations' : '← All hosts');
+
+// Who is signed in, and the way out. Nothing at all while RackTime is open to everyone.
+function drawWho() {
+  const bar = $('who');
+  bar.hidden = !places;
+  if (!places) return fill(bar);
+  fill(bar, el('span', { class: 'grow' }, previewing() ? 'Preview: this is what this location sees' : 'Signed in'),
+    el('button', { class: 'btn outline small', type: 'button', id: 'signOut', onclick: async () => {
+      turn++; note = previewing() ? 'That preview is over.' : 'Signed out on this device.';
+      const words = note;
+      signOut(); signIn(words); note = words; await load();             // off the screen first; then whatever everyone may see
+    } }, previewing() ? 'End preview' : 'Sign out'));
+}
 const plural = (n, one) => n + ' ' + one + (n === 1 ? '' : 's');
 
 function drawSessions() {
@@ -139,13 +197,13 @@ function drawSessions() {
 }
 
 function drawVenues(view) {
-  const venues = loaded.venues.map(v => ({ ...v, n: loaded.divisions.filter(d => playsAt(d, v.slug)).length })).filter(v => v.n);
+  const venues = (places || loaded.venues).map(v => ({ ...v, n: loaded.divisions.filter(d => playsAt(d, v.slug)).length })).filter(v => v.n || places);
   if (!venues.length) return fill(view, empty('📅', 'No schedules for this session yet', 'Check back once this session’s schedules are posted.'));
   venues.sort((a, b) => a.name.localeCompare(b.name));
   fill(view, el('div', { class: 'hosts' }, venues.map(v =>
     go({ host: v.slug }, { class: 'host-card' },
       el('div', { class: 'host-name' }, v.name),
-      el('div', { class: 'host-meta' }, plural(v.n, 'division'))))));
+      el('div', { class: 'host-meta' }, v.n ? plural(v.n, 'division') : 'Nothing this session')))));
 }
 
 // 8-Ball and 9-Ball divisions of the same teams share a card. The copied helpers want old field names.
@@ -176,7 +234,7 @@ function drawVenue(view, venue, here) {
 
 function drawDivision(view, venue, here, division) {
   const group = groups(here).find(g => g.includes(division));
-  const all = params().get('view') === 'all';
+  const all = !places && params().get('view') === 'all';              // the full division names other locations
   const title = group.length > 1
     ? group.map(d => d.number).join('/') + ' — ' + groupTitle(group)
     : division.number + ' — ' + division.name;
@@ -188,7 +246,7 @@ function drawDivision(view, venue, here, division) {
       el('div', { class: 'sub' }, [division.day, division.time].filter(Boolean).join(' · ') + ' · Updated ' + fmtUpdated(division.updated))),
     group.length > 1 ? el('div', { class: 'pair-tabs' }, group.map(d =>
       go({ d: d.number }, { class: 'pair-tab' + (d === division ? ' active' : ''), 'aria-current': d === division ? 'true' : null }, pairFormatLabel(d.name)))) : null,
-    el('div', { class: 'wk-toggle' }, toggle('At ' + venue.name, !all, null), toggle('Full division', all, 'all')),
+    places ? null : el('div', { class: 'wk-toggle' }, toggle('At ' + venue.name, !all, null), toggle('Full division', all, 'all')),
     weeksOf(division, venue.slug, !all).map(w => drawWeek(w, all)));
 }
 
@@ -206,9 +264,15 @@ function drawWeek(w, all) {
 }
 
 export async function start() {
-  $('home').addEventListener('click', e => { e.preventDefault(); const p = params().get('session'); history.pushState(null, '', p ? '?session=' + p : location.pathname); if (inHand()) draw(); else load(); });
-  window.addEventListener('popstate', () => { if (inHand()) draw(); else load(); });
+  $('home').addEventListener('click', e => { e.preventDefault(); waiting = null; const p = params().get('session'); history.pushState(null, '', p ? '?session=' + p : location.pathname); if (inHand()) draw(); else load(); });
+  window.addEventListener('popstate', () => { if (waiting) return; if (inHand()) draw(); else load(); });
   document.addEventListener('visibilitychange', look);
+  window.addEventListener('hashchange', open);
   setInterval(look, LOOK_EVERY_MS);
+  await open();
+}
+
+async function open() {
+  if (await arrive(() => { waiting = null; return load(); }, signIn)) { turn++; waiting = 'link'; return; }
   await load();
 }
